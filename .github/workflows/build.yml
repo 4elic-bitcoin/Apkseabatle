@@ -1,0 +1,54 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:  # Ручной запуск
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    
+    steps:
+    # Шаг 1: Клонирование репозитория
+    - name: Checkout code
+      uses: actions/checkout@v3
+    
+    # Шаг 2: Установка Python
+    - name: Set up Python
+      uses: actions/setup-python@v4
+      with:
+        python-version: '3.10'
+    
+    # Шаг 3: Сборка APK через Buildozer
+    - name: Build with Buildozer
+      uses: ArtemSBulgakov/buildozer-action@v1
+      id: buildozer
+      with:
+        workdir: .
+        buildozer_version: stable
+      env:
+        USER: root
+        PIP_BREAK_SYSTEM_PACKAGES: 1
+    
+    # Шаг 4: Загрузка APK как артефакт
+    - name: Upload APK
+      uses: actions/upload-artifact@v4
+      with:
+        name: battleship-apk
+        path: ${{ steps.buildozer.outputs.filename }}
+    
+    # Шаг 5: (Опционально) Создание Release
+    - name: Create Release
+      if: github.ref == 'refs/heads/main'
+      uses: softprops/action-gh-release@v1
+      with:
+        tag_name: v1.0-${{ github.run_number }}
+        name: Release v1.0-${{ github.run_number }}
+        files: ${{ steps.buildozer.outputs.filename }}
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
