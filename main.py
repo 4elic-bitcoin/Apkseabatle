@@ -1,641 +1,460 @@
-"""
-Морской Бой - Мобильная версия v5.6
-Игра на 2 Android телефона по Wi-Fi
-"""
-
 from kivy.app import App
 from kivy.uix.screenmanager import ScreenManager, Screen
 from kivy.uix.gridlayout import GridLayout
-from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.button import Button
 from kivy.uix.label import Label
+from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.textinput import TextInput
 from kivy.uix.popup import Popup
-from kivy.clock import Clock
 from kivy.core.window import Window
+from kivy.clock import Clock
 from kivy.graphics import Color, Rectangle, Line
-from kivy.utils import get_color_from_hex
-
 import socket
 import threading
 import json
 import random
-from queue import Queue, Empty
-from enum import Enum
-from dataclasses import dataclass
-from typing import List, Tuple, Optional
 
-# ================== КОНСТАНТЫ ==================
+Window.clearcolor = (0.1, 0.1, 0.15, 1)
 
-GRID_SIZE = 10
-DEFAULT_PORT = 5555
-SHIPS = [4, 3, 3, 2, 2, 2, 1, 1, 1, 1]
 
-# Цвета
-COLOR_WATER = get_color_from_hex('#1E90FF')
-COLOR_SHIP = get_color_from_hex('#808080')
-COLOR_HIT = get_color_from_hex('#FF4500')
-COLOR_MISS = get_color_from_hex('#B0B0B0')
-COLOR_SUNK = get_color_from_hex('#8B0000')
-COLOR_BG = get_color_from_hex('#1C1C2E')
-COLOR_BTN = get_color_from_hex('#4A5568')
-COLOR_BTN_HOVER = get_color_from_hex('#718096')
-
-# ================== ENUM & DATACLASSES ==================
-
-class MessageType(Enum):
-    CONNECT = "connect"
-    DISCONNECT = "disconnect"
-    PLAYER_ID = "player_id"
-    WAITING = "waiting"
-    OPPONENT_JOINED = "opponent_joined"
-    OPPONENT_LEFT = "opponent_left"
-    SHIPS_DATA = "ships_data"
-    SHIPS_READY = "ships_ready"
-    OPPONENT_READY = "opponent_ready"
-    BOTH_READY = "both_ready"
-    YOUR_TURN = "your_turn"
-    OPPONENT_TURN = "opponent_turn"
-    SHOT = "shot"
-    SHOT_RESULT = "shot_result"
-    OPPONENT_SHOT = "opponent_shot"
-    GAME_OVER = "game_over"
-    ERROR = "error"
-
-class CellState(Enum):
-    EMPTY = 0
-    SHIP = 1
-    HIT = 2
-    MISS = 3
-    SUNK = 4
-
-class GameMode(Enum):
-    SERVER = "server"
-    CLIENT = "client"
-
-@dataclass
 class Ship:
-    x: int
-    y: int
-    size: int
-    horizontal: bool
-    hits: int = 0
+    """Класс корабля"""
+    def __init__(self, size, positions):
+        self.size = size
+        self.positions = positions
+        self.hits = set()
+    
+    def is_sunk(self):
+        return len(self.hits) == self.size
+    
+    def hit(self, pos):
+        if pos in self.positions:
+            self.hits.add(pos)
+            return True
+        return False
 
-    def get_cells(self) -> List[Tuple[int, int]]:
-        return [(self.x + i, self.y) if self.horizontal else (self.x, self.y + i) 
-                for i in range(self.size)]
 
-    def is_sunk(self) -> bool:
-        return self.hits >= self.size
-
-# ================== КЛАССЫ ИГРОВОЙ ЛОГИКИ ==================
-
-class Board:
+class GameField:
+    """Игровое поле"""
     def __init__(self):
-        self.grid = [[CellState.EMPTY for _ in range(GRID_SIZE)] for _ in range(GRID_SIZE)]
-        self.ships: List[Ship] = []
-        self.shots_received = set()
-
-    def can_place_ship(self, x, y, size, horizontal):
-        for i in range(size):
-            nx, ny = (x + i, y) if horizontal else (x, y + i)
-            if not (0 <= nx < GRID_SIZE and 0 <= ny < GRID_SIZE):
+        self.size = 10
+        self.ships = []
+        self.shots = set()
+        self.hits = set()
+        self.misses = set()
+    
+    def can_place_ship(self, positions):
+        """Проверка возможности размещения корабля"""
+        for pos in positions:
+            row, col = pos
+            if row < 0 or row >= self.size or col < 0 or col >= self.size:
                 return False
-            # Проверка соседних клеток
-            for dx in range(-1, 2):
-                for dy in range(-1, 2):
-                    cx, cy = nx + dx, ny + dy
-                    if 0 <= cx < GRID_SIZE and 0 <= cy < GRID_SIZE:
-                        if self.grid[cy][cx] == CellState.SHIP:
+            
+            # Проверка на пересе��ение с другими кораблями
+            for dr in [-1, 0, 1]:
+                for dc in [-1, 0, 1]:
+                    check_pos = (row + dr, col + dc)
+                    for ship in self.ships:
+                        if check_pos in ship.positions:
                             return False
         return True
-
-    def place_ship(self, x, y, size, horizontal):
-        if not self.can_place_ship(x, y, size, horizontal):
-            return False
-        ship = Ship(x, y, size, horizontal)
-        self.ships.append(ship)
-        for cell_x, cell_y in ship.get_cells():
-            self.grid[cell_y][cell_x] = CellState.SHIP
-        return True
-
-    def auto_place_ships(self):
-        """Автоматическая расстановка кораблей"""
-        self.grid = [[CellState.EMPTY for _ in range(GRID_SIZE)] for _ in range(GRID_SIZE)]
-        self.ships = []
-        
-        for ship_size in SHIPS:
-            placed = False
-            for _ in range(1000):  # Максимум попыток
-                x = random.randint(0, GRID_SIZE - 1)
-                y = random.randint(0, GRID_SIZE - 1)
-                horizontal = random.choice([True, False])
-                if self.place_ship(x, y, ship_size, horizontal):
-                    placed = True
-                    break
-            if not placed:
-                # Если не удалось разместить - начинаем заново
-                return self.auto_place_ships()
-
-    def receive_shot(self, x: int, y: int) -> Tuple[bool, bool, Optional[Ship]]:
+    
+    def place_ship(self, size, positions):
+        """Размещение корабля"""
+        if self.can_place_ship(positions):
+            ship = Ship(size, positions)
+            self.ships.append(ship)
+            return True
+        return False
+    
+    def receive_shot(self, pos):
         """Обработка выстрела"""
-        if (x, y) in self.shots_received:
-            return False, False, None
+        if pos in self.shots:
+            return None
         
-        self.shots_received.add((x, y))
+        self.shots.add(pos)
         
-        if self.grid[y][x] == CellState.SHIP:
-            self.grid[y][x] = CellState.HIT
-            for ship in self.ships:
-                if (x, y) in ship.get_cells():
-                    ship.hits += 1
-                    if ship.is_sunk():
-                        self.mark_sunk(ship)
-                        return True, True, ship
-                    return True, False, ship
-        else:
-            self.grid[y][x] = CellState.MISS
+        for ship in self.ships:
+            if ship.hit(pos):
+                self.hits.add(pos)
+                return 'sunk' if ship.is_sunk() else 'hit'
         
-        return False, False, None
-
-    def mark_sunk(self, ship: Ship):
-        """Отметить потопленный корабль"""
-        for cell_x, cell_y in ship.get_cells():
-            self.grid[cell_y][cell_x] = CellState.SUNK
-            # Отметить соседние клетки как промахи
-            for dx in range(-1, 2):
-                for dy in range(-1, 2):
-                    nx, ny = cell_x + dx, cell_y + dy
-                    if 0 <= nx < GRID_SIZE and 0 <= ny < GRID_SIZE:
-                        if self.grid[ny][nx] == CellState.EMPTY:
-                            self.grid[ny][nx] = CellState.MISS
-
-    def mark_enemy_shot(self, x, y, hit, sunk=False, ship_cells=None):
-        """Отметить результат нашего выстрела"""
-        self.shots_received.add((x, y))
-        if hit:
-            self.grid[y][x] = CellState.HIT
-            if sunk and ship_cells:
-                for cx, cy in ship_cells:
-                    self.grid[cy][cx] = CellState.SUNK
-                    for dx in range(-1, 2):
-                        for dy in range(-1, 2):
-                            nx, ny = cx + dx, cy + dy
-                            if 0 <= nx < GRID_SIZE and 0 <= ny < GRID_SIZE:
-                                if self.grid[ny][nx] == CellState.EMPTY:
-                                    self.grid[ny][nx] = CellState.MISS
-        else:
-            self.grid[y][x] = CellState.MISS
-
-    def get_ships_data(self):
-        return [{"x": s.x, "y": s.y, "size": s.size, "horizontal": s.horizontal} 
-                for s in self.ships]
-
-    def all_ships_sunk(self) -> bool:
+        self.misses.add(pos)
+        return 'miss'
+    
+    def all_ships_sunk(self):
+        """Проверка потопления всех кораблей"""
         return all(ship.is_sunk() for ship in self.ships)
 
-# ================== СЕТЕВОЙ МОДУЛЬ ==================
 
 class NetworkManager:
+    """Менеджер сетевого подключения"""
     def __init__(self):
         self.socket = None
-        self.server_socket = None
+        self.is_host = False
         self.connected = False
-        self.is_server = False
-        self.message_queue = Queue()
-        self.running = False
-        self.client_conn = None
-
-    def start_server(self, port=DEFAULT_PORT):
-        """Запустить сервер (ожидание подключения)"""
-        try:
-            self.server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            self.server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            self.server_socket.bind(('0.0.0.0', port))
-            self.server_socket.listen(1)
-            self.is_server = True
-            self.running = True
-            
-            # Ожидание подключения в отдельном потоке
-            threading.Thread(target=self._accept_connection, daemon=True).start()
-            return True
-        except Exception as e:
-            print(f"[SERVER] Ошибка: {e}")
-            return False
-
-    def _accept_connection(self):
-        """Принять подключение клиента"""
-        try:
-            self.client_conn, addr = self.server_socket.accept()
-            self.socket = self.client_conn
-            self.connected = True
-            print(f"[SERVER] Подключился клиент: {addr}")
-            
-            # Отправляем приветствие
-            self.send(MessageType.OPPONENT_JOINED)
-            
-            # Кладём сообщение в СВОЮ очередь, чтобы переключить экран Сервера на PlacementScreen
-            self.message_queue.put({"type": MessageType.OPPONENT_JOINED.value, "data": {}})
-            
-            # Запускаем прием сообщений
-            threading.Thread(target=self._receive_loop, daemon=True).start()
-        except Exception as e:
-            print(f"[SERVER] Ошибка подключения: {e}")
-
-    def connect_to_server(self, host, port=DEFAULT_PORT):
-        """Подключиться к серверу"""
+        self.receive_callback = None
+    
+    def create_host(self, port=5555):
+        """Создание хоста"""
         try:
             self.socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            self.socket.settimeout(10)
-            self.socket.connect((host, port))
-            self.socket.settimeout(None)
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            self.socket.bind(('0.0.0.0', port))
+            self.socket.listen(1)
+            self.is_host = True
+            
+            def accept_connection():
+                self.conn, addr = self.socket.accept()
+                self.connected = True
+                self.start_receiving()
+            
+            threading.Thread(target=accept_connection, daemon=True).start()
+            return True
+        except Exception as e:
+            print(f"Error creating host: {e}")
+            return False
+    
+    def connect_to_host(self, ip, port=5555):
+        """Подключение к хосту"""
+        try:
+            self.socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self.socket.connect((ip, port))
+            self.conn = self.socket
             self.connected = True
-            self.running = True
-            self.is_server = False
-            
-            print(f"[CLIENT] Подключено к {host}:{port}")
-            
-            # Запускаем прием сообщений
-            threading.Thread(target=self._receive_loop, daemon=True).start()
+            self.is_host = False
+            self.start_receiving()
             return True
         except Exception as e:
-            print(f"[CLIENT] Ошибка: {e}")
+            print(f"Error connecting: {e}")
             return False
-
-    def send(self, msg_type: MessageType, data: dict = None):
-        """Отправить сообщение"""
-        if not self.connected or not self.socket:
-            return False
+    
+    def send_data(self, data):
+        """Отправка данных"""
         try:
-            message = {"type": msg_type.value, "data": data or {}}
-            json_msg = json.dumps(message) + "\n"
-            self.socket.sendall(json_msg.encode('utf-8'))
+            message = json.dumps(data) + '\n'
+            self.conn.sendall(message.encode())
             return True
         except Exception as e:
-            print(f"[NET] Ошибка отправки: {e}")
-            self.connected = False
+            print(f"Error sending data: {e}")
             return False
-
-    def _receive_loop(self):
-        """Прием сообщений"""
-        buffer = ""
-        while self.running and self.connected:
-            try:
-                data = self.socket.recv(4096).decode('utf-8')
-                if not data:
+    
+    def start_receiving(self):
+        """Запуск приема данных"""
+        def receive_loop():
+            buffer = ""
+            while self.connected:
+                try:
+                    data = self.conn.recv(1024).decode()
+                    if not data:
+                        break
+                    
+                    buffer += data
+                    while '\n' in buffer:
+                        line, buffer = buffer.split('\n', 1)
+                        if line and self.receive_callback:
+                            message = json.loads(line)
+                            Clock.schedule_once(lambda dt: self.receive_callback(message))
+                except Exception as e:
+                    print(f"Receive error: {e}")
                     break
-                
-                buffer += data
-                while "\n" in buffer:
-                    line, buffer = buffer.split("\n", 1)
-                    if line.strip():
-                        try:
-                            msg = json.loads(line)
-                            self.message_queue.put(msg)
-                        except json.JSONDecodeError:
-                            pass
-            except Exception as e:
-                print(f"[NET] Ошибка приема: {e}")
-                break
+            self.connected = False
         
-        self.connected = False
-        self.message_queue.put({"type": "disconnect"})
-
-    def get_message(self):
-        """Получить сообщение из очереди"""
-        try:
-            return self.message_queue.get_nowait()
-        except Empty:
-            return None
-
-    def disconnect(self):
-        """Разорвать соединение"""
-        self.running = False
+        threading.Thread(target=receive_loop, daemon=True).start()
+    
+    def close(self):
+        """Закрытие соединения"""
         self.connected = False
         if self.socket:
             try:
                 self.socket.close()
             except:
                 pass
-        if self.server_socket:
-            try:
-                self.server_socket.close()
-            except:
-                pass
 
-    def get_local_ip(self):
-        """Получить локальный IP"""
-        try:
-            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            s.connect(("8.8.8.8", 80))
-            ip = s.getsockname()[0]
-            s.close()
-            return ip
-        except:
-            return "Не определен"
 
-# ================== ЭКРАНЫ ПРИЛОЖЕНИЯ ==================
+class CellButton(Button):
+    """Кнопка ячейки поля"""
+    def __init__(self, row, col, **kwargs):
+        super().__init__(**kwargs)
+        self.row = row
+        self.col = col
+        self.background_normal = ''
+        self.background_color = (0.2, 0.3, 0.5, 1)
+        self.color = (1, 1, 1, 1)
+        
+    def set_ship(self):
+        self.background_color = (0.3, 0.3, 0.3, 1)
+        
+    def set_hit(self):
+        self.background_color = (0.8, 0.2, 0.2, 1)
+        self.text = 'X'
+        
+    def set_miss(self):
+        self.background_color = (0.4, 0.4, 0.6, 1)
+        self.text = '•'
+        
+    def set_sunk(self):
+        self.background_color = (0.5, 0.1, 0.1, 1)
+        self.text = '☠'
+
 
 class MenuScreen(Screen):
+    """Главное меню"""
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
-        
         layout = BoxLayout(orientation='vertical', padding=20, spacing=15)
         
-        # Заголовок
         title = Label(
-            text='[b]МОРСКОЙ БОЙ[/b]',
-            markup=True,
-            font_size='40sp',
-            size_hint=(1, 0.2)
+            text='МОРСКОЙ БОЙ',
+            font_size='32sp',
+            size_hint=(1, 0.3),
+            bold=True
         )
+        
+        host_btn = Button(
+            text='Создать игру (Хост)',
+            size_hint=(1, 0.15),
+            background_color=(0.2, 0.6, 0.8, 1)
+        )
+        host_btn.bind(on_press=self.create_game)
+        
+        join_btn = Button(
+            text='Присоединиться',
+            size_hint=(1, 0.15),
+            background_color=(0.2, 0.8, 0.6, 1)
+        )
+        join_btn.bind(on_press=self.show_join_dialog)
+        
         layout.add_widget(title)
-        
-        # Кнопки
-        btn_server = Button(
-            text='Создать игру (Сервер)',
-            size_hint=(1, 0.15),
-            background_color=COLOR_BTN
-        )
-        btn_server.bind(on_press=self.start_server)
-        layout.add_widget(btn_server)
-        
-        btn_client = Button(
-            text='Подключиться к игре',
-            size_hint=(1, 0.15),
-            background_color=COLOR_BTN
-        )
-        btn_client.bind(on_press=self.connect_to_server)
-        layout.add_widget(btn_client)
-        
-        btn_exit = Button(
-            text='Выход',
-            size_hint=(1, 0.15),
-            background_color=(0.8, 0.2, 0.2, 1)
-        )
-        btn_exit.bind(on_press=lambda x: App.get_running_app().stop())
-        layout.add_widget(btn_exit)
+        layout.add_widget(host_btn)
+        layout.add_widget(join_btn)
         
         self.add_widget(layout)
     
-    def start_server(self, instance):
+    def create_game(self, instance):
         app = App.get_running_app()
-        app.mode = GameMode.SERVER
-        self.manager.current = 'server_wait'
-    
-    def connect_to_server(self, instance):
-        app = App.get_running_app()
-        app.mode = GameMode.CLIENT
-        self.manager.current = 'client_connect'
-
-
-class ServerWaitScreen(Screen):
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-        
-        layout = BoxLayout(orientation='vertical', padding=20, spacing=15)
-        
-        layout.add_widget(Label(
-            text='Ожидание подключения...',
-            font_size='24sp',
-            size_hint=(1, 0.2)
-        ))
-        
-        self.ip_label = Label(
-            text='',
-            font_size='20sp',
-            size_hint=(1, 0.2)
-        )
-        layout.add_widget(self.ip_label)
-        
-        self.status_label = Label(
-            text='Сообщите партнеру этот IP',
-            size_hint=(1, 0.2)
-        )
-        layout.add_widget(self.status_label)
-        
-        btn_cancel = Button(
-            text='Отмена',
-            size_hint=(1, 0.15),
-            background_color=(0.8, 0.2, 0.2, 1)
-        )
-        btn_cancel.bind(on_press=self.cancel)
-        layout.add_widget(btn_cancel)
-        
-        self.add_widget(layout)
-    
-    def on_enter(self):
-        app = App.get_running_app()
-        
-        # Запуск сервера
-        if app.network.start_server():
-            ip = app.network.get_local_ip()
-            self.ip_label.text = f'Ваш IP: [b]{ip}[/b]\nПорт: {DEFAULT_PORT}'
-            self.ip_label.markup = True
-        else:
-            self.status_label.text = 'Ошибка запуска сервера!'
-    
-    def cancel(self, instance):
-        app = App.get_running_app()
-        app.network.disconnect()
-        self.manager.current = 'menu'
-
-
-class ClientConnectScreen(Screen):
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-        
-        layout = BoxLayout(orientation='vertical', padding=20, spacing=15)
-        
-        layout.add_widget(Label(
-            text='Подключение к серверу',
-            font_size='24sp',
-            size_hint=(1, 0.15)
-        ))
-        
-        layout.add_widget(Label(text='IP адрес сервера:', size_hint=(1, 0.1)))
-        
-        self.ip_input = TextInput(
-            text='192.168.1.100',
-            multiline=False,
-            size_hint=(1, 0.1),
-            font_size='18sp'
-        )
-        layout.add_widget(self.ip_input)
-        
-        layout.add_widget(Label(text='Порт:', size_hint=(1, 0.1)))
-        
-        self.port_input = TextInput(
-            text=str(DEFAULT_PORT),
-            multiline=False,
-            size_hint=(1, 0.1),
-            font_size='18sp'
-        )
-        layout.add_widget(self.port_input)
-        
-        self.status_label = Label(text='', size_hint=(1, 0.1))
-        layout.add_widget(self.status_label)
-        
-        btn_connect = Button(
-            text='Подключиться',
-            size_hint=(1, 0.15),
-            background_color=COLOR_BTN
-        )
-        btn_connect.bind(on_press=self.connect)
-        layout.add_widget(btn_connect)
-        
-        btn_back = Button(
-            text='Назад',
-            size_hint=(1, 0.15),
-            background_color=(0.8, 0.2, 0.2, 1)
-        )
-        btn_back.bind(on_press=lambda x: setattr(self.manager, 'current', 'menu'))
-        layout.add_widget(btn_back)
-        
-        self.add_widget(layout)
-    
-    def connect(self, instance):
-        app = App.get_running_app()
-        host = self.ip_input.text
-        
-        try:
-            port = int(self.port_input.text)
-        except:
-            port = DEFAULT_PORT
-        
-        self.status_label.text = 'Подключение...'
-        
-        def do_connect():
-            if app.network.connect_to_server(host, port):
-                Clock.schedule_once(lambda dt: setattr(self.manager, 'current', 'placement'))
-            else:
-                Clock.schedule_once(lambda dt: setattr(self.status_label, 'text', 'Ошибка подключения!'))
-        
-        threading.Thread(target=do_connect, daemon=True).start()
-
-
-class PlacementScreen(Screen):
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-        
-        main_layout = BoxLayout(orientation='vertical', padding=5, spacing=5)
-        
-        # Заголовок
-        main_layout.add_widget(Label(
-            text='Расставьте корабли',
-            font_size='24sp',
-            size_hint=(1, 0.1)
-        ))
-        
-        # Игровое поле
-        grid_layout = GridLayout(cols=10, spacing=2, size_hint=(1, 0.7))
-        
-        self.cells = []
-        for y in range(GRID_SIZE):
-            row = []
-            for x in range(GRID_SIZE):
-                btn = Button(background_color=COLOR_WATER)
-                btn.cell_x = x
-                btn.cell_y = y
-                grid_layout.add_widget(btn)
-                row.append(btn)
-            self.cells.append(row)
-        
-        main_layout.add_widget(grid_layout)
-        
-        # Панель управления
-        controls = BoxLayout(orientation='horizontal', size_hint=(1, 0.2), spacing=10)
-        
-        btn_auto = Button(text='Автоматически', background_color=COLOR_BTN)
-        btn_auto.bind(on_press=self.auto_place)
-        controls.add_widget(btn_auto)
-        
-        btn_ready = Button(text='Готово!', background_color=(0.2, 0.8, 0.2, 1))
-        btn_ready.bind(on_press=self.ready)
-        controls.add_widget(btn_ready)
-        
-        main_layout.add_widget(controls)
-        
-        self.add_widget(main_layout)
-    
-    def on_enter(self):
-        self.update_grid()
-    
-    def auto_place(self, instance):
-        app = App.get_running_app()
-        app.my_board.auto_place_ships()
-        self.update_grid() 
-    
-    def ready(self, instance):
-        app = App.get_running_app()
-        
-        if len(app.my_board.ships) != len(SHIPS):
-            self.show_popup('Ошибка', 'Разместите все корабли!')
-            return
-        
-        # Отправляем данные о кораблях
-        app.network.send(MessageType.SHIPS_DATA, {"ships": app.my_board.get_ships_data()})
-        app.network.send(MessageType.SHIPS_READY)
-        
-        # Сначала переходим на экран ожидания
-        self.manager.current = 'waiting'
-        
-        # # ================== ИСПРАВЛЕНИЕ БАГА ==================
-        # # Если соперник уже успел прислать SHIPS_READY раньше, пока мы были
-        # # на экране расстановки, то app.opponent_ready уже True.
-        # # В исходном коде игра стартует только в process_network и только если
-        # # в момент прихода сообщения экран уже был 'waiting'.
-        # #
-        # # Поэтому здесь, сразу после перехода на 'waiting', проверяем:
-        # # не готов ли соперник уже сейчас.
-        # # Если готов - запускаем ту же самую логику старта игры, что и в process_network.
-        # if app.opponent_ready:
-        #     # Сервер ходит первым
-        #     if app.mode == GameMode.SERVER:
-        #         app.my_turn = True
-        #         app.network.send(MessageType.YOUR_TURN)
-        #         app.network.send(MessageType.OPPONENT_TURN)
-        #     else:
-        #         app.my_turn = False
+        if app.network.create_host():
+            # Получаем IP адрес
+            hostname = socket.gethostname()
+            ip = socket.gethostbyname(hostname)
             
-        #     # Переходим в игру
-        #     self.manager.current = 'game'
-         
-    def update_grid(self):
-        app = App.get_running_app()
-        for y in range(GRID_SIZE):
-            for x in range(GRID_SIZE):
-                state = app.my_board.grid[y][x]
-                if state == CellState.SHIP:
-                    self.cells[y][x].background_color = COLOR_SHIP
-                else:
-                    self.cells[y][x].background_color = COLOR_WATER
+            popup = Popup(
+                title='Ожидание подключения',
+                content=Label(text=f'Ваш IP: {ip}\nПорт: 5555\n\nОжидание противника...'),
+                size_hint=(0.8, 0.4)
+            )
+            popup.open()
+            
+            def check_connection(dt):
+                if app.network.connected:
+                    popup.dismiss()
+                    app.my_turn = True
+                    self.manager.current = 'placement'
+            
+            Clock.schedule_interval(check_connection, 0.5)
+        else:
+            self.show_error("Не удалось создать игру")
     
-    def show_popup(self, title, message):
+    def show_join_dialog(self, instance):
+        content = BoxLayout(orientation='vertical', padding=10, spacing=10)
+        
+        ip_input = TextInput(
+            hint_text='IP адрес хоста',
+            multiline=False,
+            size_hint=(1, 0.3)
+        )
+        
+        btn_layout = BoxLayout(size_hint=(1, 0.3), spacing=10)
+        
+        connect_btn = Button(text='Подключиться')
+        cancel_btn = Button(text='Отмена')
+        
+        btn_layout.add_widget(connect_btn)
+        btn_layout.add_widget(cancel_btn)
+        
+        content.add_widget(ip_input)
+        content.add_widget(btn_layout)
+        
         popup = Popup(
-            title=title,
+            title='Подключение к игре',
+            content=content,
+            size_hint=(0.9, 0.4)
+        )
+        
+        def connect(instance):
+            ip = ip_input.text.strip()
+            if ip:
+                app = App.get_running_app()
+                if app.network.connect_to_host(ip):
+                    popup.dismiss()
+                    app.my_turn = False
+                    self.manager.current = 'placement'
+                else:
+                    self.show_error("Не удалось подключиться")
+        
+        connect_btn.bind(on_press=connect)
+        cancel_btn.bind(on_press=popup.dismiss)
+        
+        popup.open()
+    
+    def show_error(self, message):
+        popup = Popup(
+            title='Ошибка',
             content=Label(text=message),
-            size_hint=(0.8, 0.4)
+            size_hint=(0.7, 0.3)
         )
         popup.open()
 
 
-class WaitingScreen(Screen):
+class PlacementScreen(Screen):
+    """Экран расстановки кораблей"""
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         
-        layout = BoxLayout(orientation='vertical', padding=20, spacing=15)
+        main_layout = BoxLayout(orientation='vertical', padding=10, spacing=10)
         
-        self.label = Label(
-            text='Ожидание соперника...',
-            font_size='24sp'
+        # Информация
+        self.info_label = Label(
+            text='Расставьте корабли: 1x4, 2x3, 3x2, 4x1',
+            size_hint=(1, 0.1),
+            font_size='16sp'
         )
-        layout.add_widget(self.label)
         
-        self.add_widget(layout)
+        # Поле
+        self.grid = GridLayout(cols=10, spacing=2, size_hint=(1, 0.7))
+        self.cells = {}
+        
+        for row in range(10):
+            for col in range(10):
+                cell = CellButton(row, col)
+                cell.bind(on_press=self.cell_clicked)
+                self.cells[(row, col)] = cell
+                self.grid.add_widget(cell)
+        
+        # Кнопки управления
+        control_layout = BoxLayout(size_hint=(1, 0.2), spacing=10)
+        
+        self.rotate_btn = Button(text='Повернуть')
+        self.rotate_btn.bind(on_press=self.toggle_orientation)
+        
+        self.auto_btn = Button(text='Авто')
+        self.auto_btn.bind(on_press=self.auto_place)
+        
+        self.ready_btn = Button(text='Готов', disabled=True)
+        self.ready_btn.bind(on_press=self.ready)
+        
+        control_layout.add_widget(self.rotate_btn)
+        control_layout.add_widget(self.auto_btn)
+        control_layout.add_widget(self.ready_btn)
+        
+        main_layout.add_widget(self.info_label)
+        main_layout.add_widget(self.grid)
+        main_layout.add_widget(control_layout)
+        
+        self.add_widget(main_layout)
+        
+        self.horizontal = True
+        self.ships_to_place = [4, 3, 3, 2, 2, 2, 1, 1, 1, 1]
+        self.current_ship_index = 0
     
+    def on_enter(self):
+        app = App.get_running_app()
+        app.my_field = GameField()
+        self.reset_placement()
+    
+    def reset_placement(self):
+        self.current_ship_index = 0
+        for cell in self.cells.values():
+            cell.background_color = (0.2, 0.3, 0.5, 1)
+        self.update_info()
+    
+    def toggle_orientation(self, instance):
+        self.horizontal = not self.horizontal
+        self.update_info()
+    
+    def update_info(self):
+        if self.current_ship_index < len(self.ships_to_place):
+            size = self.ships_to_place[self.current_ship_index]
+            orient = "горизонтально" if self.horizontal else "вертикально"
+            self.info_label.text = f'Размещение корабля {size} клеток ({orient})'
+        else:
+            self.info_label.text = 'Все корабли размещены!'
+            self.ready_btn.disabled = False
+    
+    def cell_clicked(self, cell):
+        if self.current_ship_index >= len(self.ships_to_place):
+            return
+        
+        size = self.ships_to_place[self.current_ship_index]
+        positions = self.get_ship_positions(cell.row, cell.col, size)
+        
+        app = App.get_running_app()
+        if app.my_field.place_ship(size, positions):
+            for pos in positions:
+                self.cells[pos].set_ship()
+            
+            self.current_ship_index += 1
+            self.update_info()
+    
+    def get_ship_positions(self, row, col, size):
+        positions = []
+        if self.horizontal:
+            for i in range(size):
+                positions.append((row, col + i))
+        else:
+            for i in range(size):
+                positions.append((row + i, col))
+        return positions
+    
+    def auto_place(self, instance):
+        app = App.get_running_app()
+        app.my_field = GameField()
+        
+        for cell in self.cells.values():
+            cell.background_color = (0.2, 0.3, 0.5, 1)
+        
+        ships = [4, 3, 3, 2, 2, 2, 1, 1, 1, 1]
+        
+        for size in ships:
+            placed = False
+            attempts = 0
+            while not placed and attempts < 100:
+                row = random.randint(0, 9)
+                col = random.randint(0, 9)
+                horizontal = random.choice([True, False])
+                
+                positions = []
+                if horizontal:
+                    positions = [(row, col + i) for i in range(size)]
+                else:
+                    positions = [(row + i, col) for i in range(size)]
+                
+                if app.my_field.place_ship(size, positions):
+                    for pos in positions:
+                        self.cells[pos].set_ship()
+                    placed = True
+                
+                attempts += 1
+        
+        self.current_ship_index = len(ships)
+        self.update_info()
+    
+    def ready(self, instance):
+        app = App.get_running_app()
+        app.network.send_data({'type': 'ready'})
+        
+        self.info_label.text = 'Ожидание противника...'
+        self.ready_btn.disabled = True
+        
+        def check_start(dt):
+            if hasattr(app, 'opponent_ready') and app.opponent_ready:
+                self.manager.current = 'game'
+        
+        Clock.schedule_interval(check_start, 0.5)
+
 
 class GameScreen(Screen):
+    """Экран игры"""
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         
@@ -643,296 +462,242 @@ class GameScreen(Screen):
         
         # Статус игры
         self.status_label = Label(
-            text='',
-            font_size='20sp',
-            size_hint=(1, 0.08)
+            text='Ваш ход',
+            size_hint=(1, 0.08),
+            font_size='18sp',
+            bold=True
         )
-        main_layout.add_widget(self.status_label)
         
-        # Два поля рядом
-        grids = BoxLayout(orientation='horizontal', spacing=5, size_hint=(1, 0.85))
+        # Поле противника
+        enemy_label = Label(
+            text='Поле противника',
+            size_hint=(1, 0.06),
+            font_size='14sp'
+        )
+        
+        self.enemy_grid = GridLayout(cols=10, spacing=2, size_hint=(1, 0.4))
+        self.enemy_cells = {}
+        
+        for row in range(10):
+            for col in range(10):
+                cell = CellButton(row, col)
+                cell.bind(on_press=self.enemy_cell_clicked)
+                self.enemy_cells[(row, col)] = cell
+                self.enemy_grid.add_widget(cell)
         
         # Моё поле
-        my_grid_layout = GridLayout(cols=10, spacing=1, size_hint=(0.5, 1))
-        self.my_cells = []
-        for y in range(GRID_SIZE):
-            row = []
-            for x in range(GRID_SIZE):
-                btn = Button(background_color=COLOR_WATER)
-                my_grid_layout.add_widget(btn)
-                row.append(btn)
-            self.my_cells.append(row)
-        grids.add_widget(my_grid_layout)
-        
-        # Поле врага
-        enemy_grid_layout = GridLayout(cols=10, spacing=1, size_hint=(0.5, 1))
-        self.enemy_cells = []
-        for y in range(GRID_SIZE):
-            row = []
-            for x in range(GRID_SIZE):
-                btn = Button(background_color=COLOR_WATER)
-                btn.cell_x = x
-                btn.cell_y = y
-                btn.bind(on_press=self.shoot)
-                enemy_grid_layout.add_widget(btn)
-                row.append(btn)
-            self.enemy_cells.append(row)
-        grids.add_widget(enemy_grid_layout)
-        
-        main_layout.add_widget(grids)
-        
-        # Кнопка выхода
-        btn_exit = Button(
-            text='Выйти в меню',
-            size_hint=(1, 0.07),
-            background_color=(0.8, 0.2, 0.2, 1)
+        my_label = Label(
+            text='Ваше поле',
+            size_hint=(1, 0.06),
+            font_size='14sp'
         )
-        btn_exit.bind(on_press=self.exit_game)
-        main_layout.add_widget(btn_exit)
+        
+        self.my_grid = GridLayout(cols=10, spacing=2, size_hint=(1, 0.4))
+        self.my_cells = {}
+        
+        for row in range(10):
+            for col in range(10):
+                cell = CellButton(row, col)
+                self.my_cells[(row, col)] = cell
+                self.my_grid.add_widget(cell)
+        
+        main_layout.add_widget(self.status_label)
+        main_layout.add_widget(enemy_label)
+        main_layout.add_widget(self.enemy_grid)
+        main_layout.add_widget(my_label)
+        main_layout.add_widget(self.my_grid)
         
         self.add_widget(main_layout)
-        
-        # Обновление каждые 0.1 сек
-        Clock.schedule_interval(self.update, 0.1)
     
-    def shoot(self, instance):
+    def on_enter(self):
+        app = App.get_running_app()
+        
+        # Отображаем свои корабли
+        for ship in app.my_field.ships:
+            for pos in ship.positions:
+                self.my_cells[pos].set_ship()
+        
+        self.update_status()
+    
+    def update_status(self):
+        app = App.get_running_app()
+        if app.my_turn:
+            self.status_label.text = 'Ваш ход - стреляйте!'
+            self.status_label.color = (0.2, 1, 0.2, 1)
+        else:
+            self.status_label.text = 'Ход противника...'
+            self.status_label.color = (1, 0.5, 0.2, 1)
+    
+    def enemy_cell_clicked(self, cell):
         app = App.get_running_app()
         
         if not app.my_turn:
             return
         
-        x, y = instance.cell_x, instance.cell_y
-        
-        # Проверка - уже стреляли
-        if (x, y) in app.enemy_board.shots_received:
+        pos = (cell.row, cell.col)
+        if pos in app.enemy_shots:
             return
         
-        # Отправляем выстрел
-        app.network.send(MessageType.SHOT, {"x": x, "y": y})
-    
-    def update(self, dt):
-        app = App.get_running_app()
+        app.enemy_shots.add(pos)
+        app.network.send_data({
+            'type': 'shot',
+            'row': cell.row,
+            'col': cell.col
+        })
         
-        # Обновление статуса
-        if app.my_turn:
-            self.status_label.text = '[color=00ff00]ВАШ ХОД![/color]'
+        # Ожидаем ответа
+        self.status_label.text = 'Ожидание ответа...'
+    
+    def handle_shot_result(self, row, col, result):
+        """Обработка результата выстрела"""
+        cell = self.enemy_cells[(row, col)]
+        
+        if result == 'hit':
+            cell.set_hit()
+        elif result == 'sunk':
+            cell.set_sunk()
         else:
-            self.status_label.text = '[color=ff9900]Ход соперника...[/color]'
-        self.status_label.markup = True
+            cell.set_miss()
         
-        # Обновление моего поля
-        for y in range(GRID_SIZE):
-            for x in range(GRID_SIZE):
-                state = app.my_board.grid[y][x]
-                if state == CellState.HIT:
-                    self.my_cells[y][x].background_color = COLOR_HIT
-                elif state == CellState.MISS:
-                    self.my_cells[y][x].background_color = COLOR_MISS
-                elif state == CellState.SUNK:
-                    self.my_cells[y][x].background_color = COLOR_SUNK
-                elif state == CellState.SHIP:
-                    self.my_cells[y][x].background_color = COLOR_SHIP
-        
-        # Обновление поля врага
-        for y in range(GRID_SIZE):
-            for x in range(GRID_SIZE):
-                state = app.enemy_board.grid[y][x]
-                if state == CellState.HIT:
-                    self.enemy_cells[y][x].background_color = COLOR_HIT
-                elif state == CellState.MISS:
-                    self.enemy_cells[y][x].background_color = COLOR_MISS
-                elif state == CellState.SUNK:
-                    self.enemy_cells[y][x].background_color = COLOR_SUNK
-    
-    def exit_game(self, instance):
         app = App.get_running_app()
-        app.network.disconnect()
-        app.reset_game()
-        self.manager.current = 'menu'
-
-
-class GameOverScreen(Screen):
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
         
-        layout = BoxLayout(orientation='vertical', padding=20, spacing=15)
+        # Если промах, передаем ход
+        if result == 'miss':
+            app.my_turn = False
         
-        self.result_label = Label(
-            text='',
-            font_size='32sp',
-            size_hint=(1, 0.3)
-        )
-        layout.add_widget(self.result_label)
-        
-        btn_menu = Button(
-            text='В меню',
-            size_hint=(1, 0.2),
-            background_color=COLOR_BTN
-        )
-        btn_menu.bind(on_press=self.to_menu)
-        layout.add_widget(btn_menu)
-        
-        self.add_widget(layout)
+        self.update_status()
     
-    def set_result(self, won):
-        if won:
-            self.result_label.text = '[color=ffd700]ПОБЕДА![/color]'
+    def handle_incoming_shot(self, row, col):
+        """Обработка входящего выстрела"""
+        app = App.get_running_app()
+        pos = (row, col)
+        
+        result = app.my_field.receive_shot(pos)
+        
+        # Обновляем визуализацию
+        cell = self.my_cells[pos]
+        if result == 'hit':
+            cell.set_hit()
+        elif result == 'sunk':
+            cell.set_sunk()
         else:
-            self.result_label.text = '[color=ff4500]Поражение[/color]'
-        self.result_label.markup = True
+            cell.set_miss()
+        
+        # Отправляем результат
+        app.network.send_data({
+            'type': 'shot_result',
+            'row': row,
+            'col': col,
+            'result': result
+        })
+        
+        # Проверяем поражение
+        if app.my_field.all_ships_sunk():
+            self.game_over(False)
+            return
+        
+        # Если промах, передаем ход
+        if result == 'miss':
+            app.my_turn = True
+        
+        self.update_status()
     
-    def to_menu(self, instance):
-        app = App.get_running_app()
-        app.network.disconnect()
-        app.reset_game()
-        self.manager.current = 'menu'
+    def game_over(self, victory):
+        """Окончание игры"""
+        message = 'Победа!' if victory else 'Поражение!'
+        color = (0.2, 1, 0.2, 1) if victory else (1, 0.2, 0.2, 1)
+        
+        popup_content = BoxLayout(orientation='vertical', padding=10, spacing=10)
+        
+        result_label = Label(
+            text=message,
+            font_size='24sp',
+            bold=True,
+            color=color
+        )
+        
+        menu_btn = Button(text='В меню', size_hint=(1, 0.3))
+        
+        popup_content.add_widget(result_label)
+        popup_content.add_widget(menu_btn)
+        
+        popup = Popup(
+            title='Игра окончена',
+            content=popup_content,
+            size_hint=(0.7, 0.4),
+            auto_dismiss=False
+        )
+        
+        def to_menu(instance):
+            popup.dismiss()
+            app = App.get_running_app()
+            app.network.close()
+            app.reset_game()
+            self.manager.current = 'menu'
+        
+        menu_btn.bind(on_press=to_menu)
+        popup.open()
 
-# ================== ГЛАВНОЕ ПРИЛОЖЕНИЕ ==================
 
 class BattleshipApp(App):
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-        self.network = NetworkManager()
-        self.my_board = Board()
-        self.enemy_board = Board()
-        self.my_turn = False
-        self.mode = None
-        self.opponent_ready = False
-    
+    """Главное приложение"""
     def build(self):
-        Window.clearcolor = COLOR_BG
+        self.network = NetworkManager()
+        self.my_field = None
+        self.my_turn = False
+        self.opponent_ready = False
+        self.enemy_shots = set()
+        
+        self.network.receive_callback = self.handle_network_message
         
         sm = ScreenManager()
         sm.add_widget(MenuScreen(name='menu'))
-        sm.add_widget(ServerWaitScreen(name='server_wait'))
-        sm.add_widget(ClientConnectScreen(name='client_connect'))
         sm.add_widget(PlacementScreen(name='placement'))
-        sm.add_widget(WaitingScreen(name='waiting'))
         sm.add_widget(GameScreen(name='game'))
-        sm.add_widget(GameOverScreen(name='game_over'))
-        
-        # Обработка сетевых сообщений
-        Clock.schedule_interval(self.process_network, 0.1)
         
         return sm
     
-    def process_network(self, dt):
-        """Обработка входящих сообщений"""
-        while True:
-            msg = self.network.get_message()
-            if msg is None:
-                break
+    def handle_network_message(self, message):
+        """Обработка сетевых сообщений"""
+        msg_type = message.get('type')
+        
+        if msg_type == 'ready':
+            self.opponent_ready = True
+        
+        elif msg_type == 'shot':
+            game_screen = self.root.get_screen('game')
+            game_screen.handle_incoming_shot(message['row'], message['col'])
+        
+        elif msg_type == 'shot_result':
+            game_screen = self.root.get_screen('game')
+            game_screen.handle_shot_result(
+                message['row'],
+                message['col'],
+                message['result']
+            )
             
-            msg_type = msg.get("type")
-            data = msg.get("data", {})
-            
-            if msg_type == MessageType.OPPONENT_JOINED.value:
-                # Соперник подключился
-                Clock.schedule_once(lambda dt: setattr(self.root, 'current', 'placement'))
-            
-            elif msg_type == MessageType.SHIPS_DATA.value:
-                # Получены корабли соперника (не используем)
-                pass
-            
-            elif msg_type == MessageType.SHIPS_READY.value:
-                self.opponent_ready = True
+            # Проверяем победу
+            if message['result'] in ['hit', 'sunk']:
+                # Подсчитываем потопленные корабли
+                sunk_count = sum(1 for pos in self.enemy_shots 
+                               if self.root.get_screen('game').enemy_cells[pos].text == '☠')
                 
-                # Если оба готовы - начинаем игру
-                if self.root.current == 'waiting':
-                    # Сервер ходит первым
-                    if self.mode == GameMode.SERVER:
-                        self.my_turn = True
-                        self.network.send(MessageType.YOUR_TURN)
-                        self.network.send(MessageType.OPPONENT_TURN)
-                    else:
-                        self.my_turn = False
-                    
-                    Clock.schedule_once(lambda dt: setattr(self.root, 'current', 'game'))
-            
-            elif msg_type == MessageType.YOUR_TURN.value:
-                self.my_turn = True
-            
-            elif msg_type == MessageType.OPPONENT_TURN.value:
-                self.my_turn = False
-            
-            elif msg_type == MessageType.SHOT.value:
-                # Соперник сделал выстрел
-                x, y = data.get("x"), data.get("y")
-                hit, sunk, ship = self.my_board.receive_shot(x, y)
-                
-                # Отправляем результат
-                result = {
-                    "x": x,
-                    "y": y,
-                    "hit": hit,
-                    "sunk": sunk,
-                    "ship_cells": ship.get_cells() if sunk and ship else None
-                }
-                self.network.send(MessageType.SHOT_RESULT, result)
-                
-                # Проверка поражения
-                if self.my_board.all_ships_sunk():
-                    self.network.send(MessageType.GAME_OVER, {"winner": "opponent"})
-                    Clock.schedule_once(lambda dt: self.show_game_over(False))
-                
-                # Передача хода
-                if hit:
-                    # Попал - продолжает стрелять
-                    self.my_turn = False
-                    self.network.send(MessageType.YOUR_TURN)
-                else:
-                    # Промах - ход переходит
-                    self.my_turn = True
-                    self.network.send(MessageType.OPPONENT_TURN)
-            
-            elif msg_type == MessageType.SHOT_RESULT.value:
-                # Результат нашего выстрела
-                x, y = data.get("x"), data.get("y")
-                hit = data.get("hit")
-                sunk = data.get("sunk")
-                ship_cells = data.get("ship_cells")
-                
-                self.enemy_board.mark_enemy_shot(x, y, hit, sunk, ship_cells)
-                
-                # Передача хода
-                if not hit:
-                    self.my_turn = False
-            
-            elif msg_type == MessageType.GAME_OVER.value:
-                winner = data.get("winner")
-                won = (winner != "opponent")
-                Clock.schedule_once(lambda dt: self.show_game_over(won))
-            
-            elif msg_type == "disconnect":
-                # Соединение разорвано
-                if self.root.current in ['game', 'waiting', 'placement']:
-                    Clock.schedule_once(lambda dt: self.show_popup('Ошибка', 'Соединение потеряно!'))
-                    Clock.schedule_once(lambda dt: setattr(self.root, 'current', 'menu'), 1)
-    
-    def show_game_over(self, won):
-        screen = self.root.get_screen('game_over')
-        screen.set_result(won)
-        self.root.current = 'game_over'
-    
-    def show_popup(self, title, message):
-        popup = Popup(
-            title=title,
-            content=Label(text=message),
-            size_hint=(0.8, 0.4)
-        )
-        popup.open()
+                if sunk_count >= 20:  # Все корабли потоплены
+                    game_screen.game_over(True)
     
     def reset_game(self):
-        self.my_board = Board()
-        self.enemy_board = Board()
+        """Сброс игры"""
+        self.my_field = None
         self.my_turn = False
         self.opponent_ready = False
-        self.mode = None
+        self.enemy_shots = set()
+        self.network = NetworkManager()
+        self.network.receive_callback = self.handle_network_message
     
     def on_stop(self):
-        self.network.disconnect()
+        """При закрытии приложения"""
+        self.network.close()
 
-# ================== ЗАПУСК ==================
 
 if __name__ == '__main__':
     BattleshipApp().run()
