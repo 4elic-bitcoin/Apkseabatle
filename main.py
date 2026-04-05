@@ -1,5 +1,5 @@
 """
-Морской Бой - Мобильная версия
+Морской Бой - Мобильная версия v5.6
 Игра на 2 Android телефона по Wi-Fi
 """
 
@@ -564,7 +564,7 @@ class PlacementScreen(Screen):
     def auto_place(self, instance):
         app = App.get_running_app()
         app.my_board.auto_place_ships()
-        self.update_grid()
+        self.update_grid() 
     
     def ready(self, instance):
         app = App.get_running_app()
@@ -577,8 +577,30 @@ class PlacementScreen(Screen):
         app.network.send(MessageType.SHIPS_DATA, {"ships": app.my_board.get_ships_data()})
         app.network.send(MessageType.SHIPS_READY)
         
+        # Сначала переходим на экран ожидания
         self.manager.current = 'waiting'
-    
+        
+        # # ================== ИСПРАВЛЕНИЕ БАГА ==================
+        # # Если соперник уже успел прислать SHIPS_READY раньше, пока мы были
+        # # на экране расстановки, то app.opponent_ready уже True.
+        # # В исходном коде игра стартует только в process_network и только если
+        # # в момент прихода сообщения экран уже был 'waiting'.
+        # #
+        # # Поэтому здесь, сразу после перехода на 'waiting', проверяем:
+        # # не готов ли соперник уже сейчас.
+        # # Если готов - запускаем ту же самую логику старта игры, что и в process_network.
+        # if app.opponent_ready:
+        #     # Сервер ходит первым
+        #     if app.mode == GameMode.SERVER:
+        #         app.my_turn = True
+        #         app.network.send(MessageType.YOUR_TURN)
+        #         app.network.send(MessageType.OPPONENT_TURN)
+        #     else:
+        #         app.my_turn = False
+            
+        #     # Переходим в игру
+        #     self.manager.current = 'game'
+         
     def update_grid(self):
         app = App.get_running_app()
         for y in range(GRID_SIZE):
@@ -611,7 +633,7 @@ class WaitingScreen(Screen):
         layout.add_widget(self.label)
         
         self.add_widget(layout)
-
+    
 
 class GameScreen(Screen):
     def __init__(self, **kwargs):
